@@ -19,9 +19,10 @@ jobs:
 
       - name: Auto-Extract virax-android.zip (if uploaded as ZIP)
         run: |
-          if [ -f "virax-android.zip" ]; then
-            echo "Found virax-android.zip — extracting automatically..."
-            unzip -o -q virax-android.zip -d _virax_tmp
+          ZIP_FILE=$(ls virax-android*.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Extracting $ZIP_FILE..."
+            unzip -o -q "$ZIP_FILE" -d _virax_tmp
             if [ -d "_virax_tmp/virax-android" ]; then
               cp -rf _virax_tmp/virax-android/* .
             else
@@ -45,24 +46,27 @@ jobs:
       - name: Configure Pre-Installed Android SDK
         run: |
           SDK_PATH="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_PATH" ]; then
+            echo "::error::Android SDK not found at $SDK_PATH"
+            exit 1
+          fi
           echo "ANDROID_HOME=$SDK_PATH" >> $GITHUB_ENV
           echo "ANDROID_SDK_ROOT=$SDK_PATH" >> $GITHUB_ENV
-          echo "Using Android SDK at: $SDK_PATH"
-          ls -la "$SDK_PATH"
-          SDKMANAGER=$(find "$SDK_PATH/cmdline-tools" -name sdkmanager 2>/dev/null | head -n 1)
+          echo "Using pre-installed Android SDK: $SDK_PATH"
+          SDKMANAGER=$(find "$SDK_PATH/cmdline-tools" -name sdkmanager 2>/dev/null | head -n 1 || true)
           if [ -n "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
           fi
 
-      - name: Setup Python for App Icon Generation
+      - name: Setup Python & Pillow for Launcher Icons
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install Pillow for Android Launcher Icons
+      - name: Install Pillow
         run: pip install --quiet pillow
 
-      - name: Install NPM dependencies
+      - name: Install NPM Dependencies
         run: npm install --no-audit --no-fund
 
       - name: Generate Android Platform (if missing)
@@ -71,24 +75,42 @@ jobs:
             npx cap add android
           fi
 
-      - name: Apply VIRAX Launcher Icons from Logo
+      - name: Patch AndroidManifest.xml (OAuth Deep Link com.virax.app://login-callback)
+        run: |
+          python3 - << 'PY'
+          import os, re
+          manifest = "android/app/src/main/AndroidManifest.xml"
+          if not os.path.exists(manifest):
+              raise SystemExit(f"Missing {manifest}")
+          txt = open(manifest).read()
+          intent_block = '''
+              <intent-filter>
+                  <action android:name="android.intent.action.VIEW" />
+                  <category android:name="android.intent.category.DEFAULT" />
+                  <category android:name="android.intent.category.BROWSABLE" />
+                  <data android:scheme="com.virax.app" android:host="login-callback" />
+              </intent-filter>'''
+          if "com.virax.app" not in txt:
+              txt = re.sub(r'(</activity>)', intent_block + r'\n        \1', txt, count=1)
+          if "android.permission.INTERNET" not in txt:
+              txt = txt.replace("</manifest>", '    <uses-permission android:name="android.permission.INTERNET" />\n</manifest>')
+          open(manifest, "w").write(txt)
+          print("AndroidManifest.xml patched with OAuth deep-link callback.")
+          PY
+
+      - name: Generate VIRAX Launcher Icons from Logo
         run: |
           python3 - << 'PY'
           import os
           from PIL import Image
-
           logo_path = "www/assets/virax-logo-full.png"
           if not os.path.exists(logo_path):
-              print("Logo not found, keeping default icons.")
+              print("Logo not found, skipping custom icons.")
               raise SystemExit(0)
-
           im = Image.open(logo_path).convert("RGBA")
           densities = {
-              "mipmap-mdpi": 48,
-              "mipmap-hdpi": 72,
-              "mipmap-xhdpi": 96,
-              "mipmap-xxhdpi": 144,
-              "mipmap-xxxhdpi": 192,
+              "mipmap-mdpi": 48, "mipmap-hdpi": 72, "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144, "mipmap-xxxhdpi": 192,
           }
           res_root = "android/app/src/main/res"
           for folder, size in densities.items():
@@ -99,10 +121,9 @@ jobs:
               resized.save(os.path.join(target_dir, "ic_launcher_round.png"), "PNG")
               fg = im.resize((int(size * 1.15), int(size * 1.15)), Image.Resampling.LANCZOS)
               canvas = Image.new("RGBA", (size, size), (0, 0, 0, 255))
-              offset = ((size - fg.width) // 2, (size - fg.height) // 2)
-              canvas.paste(fg, offset, fg)
+              canvas.paste(fg, ((size - fg.width) // 2, (size - fg.height) // 2), fg)
               canvas.save(os.path.join(target_dir, "ic_launcher_foreground.png"), "PNG")
-          print("VIRAX launcher icons generated successfully.")
+          print("VIRAX launcher icons generated.")
           PY
 
       - name: Sync Web Assets into Android Project
@@ -113,7 +134,7 @@ jobs:
 
       - name: Build Debug APK
         working-directory: android
-        run: ./gradlew assembleDebug --no-daemon
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Rename APK Artifact
         run: cp android/app/build/outputs/apk/debug/app-debug.apk VIRAX-debug.apk
